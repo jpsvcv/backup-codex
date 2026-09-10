@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +13,8 @@ from codex_backup.core import (
     BackupIntegrityError,
     collect_entries,
     create_backup,
+    filesystem_path,
+    remove_tree,
     restore_backup,
     verify_backup,
 )
@@ -48,6 +52,40 @@ def build_sample_codex_home(root: Path) -> Path:
 
 
 class BackupFlowTests(unittest.TestCase):
+    def test_filesystem_path_uses_extended_prefix_on_windows(self) -> None:
+        """Filesystem paths should support deeply nested Codex plugin trees."""
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            converted_path = filesystem_path(Path(temp_dir))
+            if os.name == "nt":
+                self.assertTrue(str(converted_path).startswith("\\\\?\\"))
+            else:
+                self.assertEqual(converted_path, Path(temp_dir).resolve())
+
+    def test_zip_backup_supports_deeply_nested_paths(self) -> None:
+        """A zip backup should preserve paths longer than legacy MAX_PATH."""
+
+        root = Path(tempfile.mkdtemp(prefix="codex-backup-deep-test-"))
+        try:
+            codex_home = build_sample_codex_home(root)
+            deep_relative_path = Path(*(["deep-directory-name"] * 16)) / "state.txt"
+            deep_source = filesystem_path(codex_home / deep_relative_path)
+            deep_source.parent.mkdir(parents=True, exist_ok=True)
+            deep_source.write_text("deep Codex state", encoding="utf-8")
+            os.utime(deep_source, (0, 0))
+            os.chmod(deep_source, stat.S_IREAD)
+
+            backup_path = root / "deep-backup.zip"
+            create_backup(codex_home, backup_path, force=True)
+            verify_backup(backup_path)
+
+            restored_home = root / "deep-restored-home"
+            restore_backup(backup_path, restored_home, replace_destination=True)
+            restored_file = filesystem_path(restored_home / deep_relative_path)
+            self.assertEqual(restored_file.read_text(encoding="utf-8"), "deep Codex state")
+        finally:
+            remove_tree(root, ignore_errors=True)
+
     def test_collect_entries_portable_excludes_runtime_and_optional_secrets(self) -> None:
         """Portable mode should skip transient runtime files and optional secrets."""
 

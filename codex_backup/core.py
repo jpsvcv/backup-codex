@@ -12,6 +12,7 @@ import os
 import platform
 import shutil
 import sqlite3
+import stat
 import tempfile
 import zipfile
 from contextlib import contextmanager
@@ -40,6 +41,26 @@ class BackupError(RuntimeError):
 
 class BackupIntegrityError(BackupError):
     """Raised when a backup does not match its manifest."""
+
+
+def filesystem_path(path: Path) -> Path:
+    """Return a Windows extended-length path when required.
+
+    Codex plugins can contain deeply nested reference trees. Prefixing absolute
+    Windows paths with ``\\\\?\\`` bypasses the legacy MAX_PATH limit while
+    remaining transparent to ``pathlib``, ``sqlite3`` and ``zipfile``.
+    """
+
+    resolved_path = path.resolve()
+    if os.name != "nt":
+        return resolved_path
+
+    raw_path = str(resolved_path)
+    if raw_path.startswith("\\\\?\\"):
+        return resolved_path
+    if raw_path.startswith("\\\\"):
+        return Path(f"\\\\?\\UNC\\{raw_path[2:]}")
+    return Path(f"\\\\?\\{raw_path}")
 
 
 def resolve_codex_home(
@@ -89,10 +110,11 @@ def collect_entries(
     """Walk the Codex directory and build the list of files to capture."""
 
     entries: list[BackupEntry] = []
+    scan_root = filesystem_path(codex_home)
 
-    for current_root, dir_names, file_names in os.walk(codex_home):
+    for current_root, dir_names, file_names in os.walk(scan_root):
         root_path = Path(current_root)
-        relative_root = root_path.relative_to(codex_home).as_posix()
+        relative_root = root_path.relative_to(scan_root).as_posix()
         if relative_root == ".":
             relative_root = ""
         relative_prefix = f"{relative_root}/" if relative_root else ""
@@ -109,7 +131,7 @@ def collect_entries(
         file_names.sort()
         for file_name in file_names:
             file_path = root_path / file_name
-            relative_path = file_path.relative_to(codex_home).as_posix()
+            relative_path = file_path.relative_to(scan_root).as_posix()
             if is_excluded(relative_path, mode, include_secrets):
                 continue
             stat = file_path.stat()
@@ -167,9 +189,27 @@ def ensure_clean_destination(path: Path, *, force: bool) -> None:
     if not force:
         raise FileExistsError(f"Destination already exists: {path}")
     if path.is_dir():
-        shutil.rmtree(path)
+        remove_tree(path)
     else:
         path.unlink()
+
+
+def remove_tree(path: Path, *, ignore_errors: bool = False) -> None:
+    """Remove a directory tree, retrying Windows read-only files as writable."""
+
+    def make_writable_and_retry(function, failing_path, _error_info) -> None:
+        try:
+            os.chmod(failing_path, stat.S_IWRITE)
+            function(failing_path)
+        except OSError:
+            if not ignore_errors:
+                raise
+
+    shutil.rmtree(
+        filesystem_path(path),
+        ignore_errors=False,
+        onerror=make_writable_and_retry,
+    )
 
 
 def write_json(path: Path, payload: dict) -> None:
@@ -221,8 +261,8 @@ def materialize_backup(
 
     materialized_entries: list[BackupEntry] = []
     for entry in entries:
-        source_path = codex_home / Path(entry.relative_path)
-        destination_path = payload_root / Path(entry.relative_path)
+        source_path = filesystem_path(codex_home / Path(entry.relative_path))
+        destination_path = filesystem_path(payload_root / Path(entry.relative_path))
 
         # SQLite files are snapshotted instead of copied raw so open databases
         # can be backed up consistently without depending on WAL sidecars.
@@ -299,7 +339,9 @@ def _create_directory_backup(
     """Create a backup as a directory tree."""
 
     ensure_clean_destination(destination_path, force=force)
-    temporary_root = Path(tempfile.mkdtemp(prefix="codex-backup-", dir=str(destination_path.parent)))
+    temporary_root = filesystem_path(
+        Path(tempfile.mkdtemp(prefix="codex-backup-", dir=str(destination_path.parent)))
+    )
     try:
         manifest = materialize_backup(
             codex_home,
@@ -311,7 +353,7 @@ def _create_directory_backup(
         return manifest
     finally:
         if temporary_root.exists():
-            shutil.rmtree(temporary_root, ignore_errors=True)
+            remove_tree(temporary_root, ignore_errors=True)
 
 
 def _create_zip_backup(
@@ -325,7 +367,9 @@ def _create_zip_backup(
     """Create a backup as a compressed ``.zip`` archive."""
 
     ensure_clean_destination(destination_path, force=force)
-    temporary_root = Path(tempfile.mkdtemp(prefix="codex-backup-", dir=str(destination_path.parent)))
+    temporary_root = filesystem_path(
+        Path(tempfile.mkdtemp(prefix="codex-backup-", dir=str(destination_path.parent)))
+    )
     temporary_archive = destination_path.with_name(f"{destination_path.name}.tmp")
     if temporary_archive.exists():
         temporary_archive.unlink()
@@ -337,7 +381,12 @@ def _create_zip_backup(
             mode=mode,
             include_secrets=include_secrets,
         )
-        with zipfile.ZipFile(temporary_archive, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        with zipfile.ZipFile(
+            temporary_archive,
+            "w",
+            compression=zipfile.ZIP_DEFLATED,
+            strict_timestamps=False,
+        ) as archive:
             for path in sorted(temporary_root.rglob("*")):
                 if path.is_file():
                     archive.write(path, path.relative_to(temporary_root).as_posix())
@@ -347,7 +396,7 @@ def _create_zip_backup(
         if temporary_archive.exists():
             temporary_archive.unlink(missing_ok=True)
         if temporary_root.exists():
-            shutil.rmtree(temporary_root, ignore_errors=True)
+            remove_tree(temporary_root, ignore_errors=True)
 
 
 def load_manifest(backup_root: Path) -> BackupManifest:
@@ -384,17 +433,19 @@ def open_backup_root(source: str | os.PathLike[str]) -> Iterator[Path]:
 
     source_path = Path(source).expanduser().resolve()
     if source_path.is_dir():
-        yield source_path
+        yield filesystem_path(source_path)
         return
 
     if source_path.suffix.lower() != ".zip":
         raise BackupError(f"Unsupported backup format: {source_path}")
 
-    with tempfile.TemporaryDirectory(prefix="codex-backup-restore-") as temp_dir:
-        temporary_root = Path(temp_dir)
+    temporary_root = filesystem_path(Path(tempfile.mkdtemp(prefix="codex-backup-restore-")))
+    try:
         with zipfile.ZipFile(source_path, "r") as archive:
             archive.extractall(temporary_root)
         yield temporary_root
+    finally:
+        remove_tree(temporary_root, ignore_errors=True)
 
 
 def cleanup_sqlite_sidecars(database_path: Path) -> None:
@@ -470,10 +521,11 @@ def clear_directory_contents(target_codex_home: Path) -> None:
 
     validate_replace_destination(target_codex_home)
     for child in target_codex_home.iterdir():
+        filesystem_child = filesystem_path(child)
         if child.is_dir():
-            shutil.rmtree(child)
+            remove_tree(filesystem_child)
         else:
-            child.unlink()
+            filesystem_child.unlink()
 
 
 def restore_backup(
@@ -506,7 +558,7 @@ def restore_backup(
             for entry in manifest.entries:
                 if skip_secrets and is_secret_path(entry.relative_path):
                     continue
-                destination_path = target_codex_home / Path(entry.relative_path)
+                destination_path = filesystem_path(target_codex_home / Path(entry.relative_path))
                 if destination_path.exists() and not force:
                     collisions.append(entry.relative_path)
 
@@ -524,11 +576,11 @@ def restore_backup(
             if not source_path.exists():
                 raise BackupError(f"Backup payload is missing: {source_path}")
 
-            destination_path = target_codex_home / Path(entry.relative_path)
+            destination_path = filesystem_path(target_codex_home / Path(entry.relative_path))
             destination_path.parent.mkdir(parents=True, exist_ok=True)
             if destination_path.exists() and force:
                 if destination_path.is_dir():
-                    shutil.rmtree(destination_path)
+                    remove_tree(destination_path)
                 else:
                     destination_path.unlink()
             shutil.copy2(source_path, destination_path)
