@@ -1,5 +1,7 @@
 # backup-codex
 
+> A aplicação web e as ferramentas de backup do ChatGPT e do Codex estão reunidas em [backup-codex-chatgpt](https://github.com/jpsvcv/backup-codex-chatgpt), um repositório privado com acesso restrito. Consulte o README desse projeto para instalar o leitor local em Docker e importar cópias existentes. Os comandos abaixo continuam disponíveis nesta versão independente.
+
 [![CI](https://github.com/jpsvcv/backup-codex/actions/workflows/ci.yml/badge.svg)](https://github.com/jpsvcv/backup-codex/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/jpsvcv/backup-codex)](https://github.com/jpsvcv/backup-codex/releases)
 [![License](https://img.shields.io/github/license/jpsvcv/backup-codex)](https://github.com/jpsvcv/backup-codex/blob/main/LICENSE)
